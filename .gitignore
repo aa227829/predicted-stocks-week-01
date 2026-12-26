@@ -1,0 +1,7 @@
+state.json
+state.json.tmp
+trades.log
+.env
+__pycache__/
+*.pyc
+.DS_Store

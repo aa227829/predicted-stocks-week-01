@@ -1,0 +1,1 @@
+{"entry_batch_frac":0.5,"max_invested_frac":0.35,"max_names":2,"name_frac":0.1,"portfolio_stop_pct":0.01,"spy_frac":0.15,"stop_pct":0.025,"trim_pct":0.02,"universe":["SPY","AAPL","MSFT","NVDA","AMZN","META","GOOGL"]}
