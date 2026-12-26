@@ -23,8 +23,8 @@ and treats avoiding a losing day as more important than chasing a big day.
 | Each momentum name | 20% | **10%** | Top-2 names, 7.5-10% band. |
 | Per-name stop | -1.2% | **-2.5%** | At ~2% daily single-name vol, -1.2% is 0.6 sigma (noise triggers); -2.5% is ~1.25 sigma. |
 | Trim half | +2% | +2% (keep) | Take half the win, let the rest run; resets stop basis. |
-| Portfolio stop | -1% (SPY day) | -1% (keep) | Market-wide down day: halve everything. At 35% invested this is a mild de-risk, kept as a circuit breaker. |
-| Entry batching | all at open | **two batches** | Batch 1 = 50% of target at open; batch 2 = remainder at mid if still above 10-day SMA (next open tops up the rest). Also builds the fill count. |
+| Portfolio stop | -1% (SPY day) | -1% (keep) | Market-wide down day: halve everything — sell half of each position, never liquidate. Fires at most once per trading day (one halve per day, even though the bot runs open/mid/close). At 35% invested this is a mild de-risk, kept as a circuit breaker. |
+| Entry batching | all at open | **two batches** | Batch 1 = 50% of target at open; batch 2 = remainder at mid if still above 10-day SMA. If a name has fallen below its 10-day SMA, its second batch is skipped — never topped up at a later open — and the skipped notional is redirected to SPY (total still capped at 35%). Also builds the fill count. |
 
 ## MPPM scenarios (exact formula, rf 4%/yr, 3 live days + 2 flat)
 
@@ -37,7 +37,8 @@ and treats avoiding a losing day as more important than chasing a big day.
 | +0.10%/day | 1.0% | +0.05 (approx. par, not negative) |
 | +0.05%/day | 0.58% | +0.01 (par) |
 
-Target: MPPM ≥ 0.2 (live days averaging +0.2% at ~0.6% vol). Hard floor:
+Target: MPPM ≥ 0.2 — **assumption, no leaderboard MPPM data available**
+(roughly: three live days each averaging +0.2% at ~0.5% daily vol). Hard floor:
 MPPM > 0, otherwise no paid place at all.
 
 ## Rules
@@ -48,16 +49,20 @@ MPPM > 0, otherwise no paid place at all.
   from Yahoo Finance). SPY gets 15% of equity; the top-2 qualifying names
   get 10% each; at most 35% invested, the rest stays cash.
 - **Batch 2** (mid run, non-final days): top up held names still below
-  target if still above the 10-day SMA at midday. Skipped batches are
-  topped up at the next open run (targets are re-computed, so the signal
-  still gates them).
+  target if still above the 10-day SMA at midday. A name that has fallen
+  below its SMA gets no top-up: the skipped notional is redirected to SPY
+  (if SPY is targeted; otherwise it stays cash), and it is never topped up
+  at a later open. The same fresh SMA check applies to top-ups at the open
+  run — below the SMA means no top-up, shortfall redirected to SPY. Total
+  invested stays capped at 35%.
 - **Stops** (every run): sell a name down >2.5% from entry; sell half a
-  name up >2%; halve all positions if SPY is down >1% on the day.
+  name up >2%; halve all positions (sell half of each position, never
+  liquidate) if SPY is down >1% on the day — at most once per trading day.
 - **Rotation** (open run): sell names that no longer qualify, buy new
   qualifiers.
-- **Exit**: liquidate everything at the final close run (Wed Dec 30, 15:35
-  ET). If the fill count is short (<10 stock fills), the final day splits
-  the exit into two tranches.
+- **Exit**: fixed two tranches on the final day (Wed Dec 30): sell half of
+  every position at the open run (~09:35 ET) and the rest at the close run
+  (15:35 ET). No fill-count condition.
 - **Orders**: market, `asset_class=stock`, `time_in_force=day`, every order
   tagged `mf1.<commit8>.<n>`. Buys by notional (≤15% of equity per order,
   inside the venue's 25% size cap); sells by exact position qty.
@@ -71,11 +76,23 @@ MPPM > 0, otherwise no paid place at all.
   resting mf1: bind order counts toward orders_accepted on predicted.gg
   until excluded upstream, so place at least 4 tagged race orders
   alongside your bind order (4 / 5 = 80%)".
-- Planned fills: 3 names x 2 entry batches = 6, final exit split in two
-  tranches x 3 names = 6, **total 12, leaving 2 spare** over the 10 minimum.
+- Planned fills: 3 names x 2 entry batches = 6, final exit always split in
+  two tranches x 3 names = 6, **total 12, leaving 2 spare** over the 10 minimum.
   Trims/rotations add more. Tag ratio at 12 tagged orders: 12/13 = 92.3%.
 - The bot's venue-side fill counter counts orders with filled_qty > 0
   (never fill events), matching the conservative rule.
+
+## Manual note (Dec 30, human step — not in code)
+
+- **Dec 30 manual halve rule**: if the first two live days (Dec 28–29) are up
+  ≥ +0.4% in total, halve the position for day 3 (Dec 30) — i.e. run the final
+  day at half the usual size before the fixed two-tranche exit. This is a
+  human decision, not bot logic: the bot does not implement it.
+- Any manual order placed under this rule must still be tagged
+  `mf1.<commit8>.<n>` (continuing the bot's tag sequence) so the fill/tag
+  accounting stays intact.
+- Record the decision rationale at the time (two-day P&L, why halving was
+  chosen) — do not halve silently.
 
 ## What it does not do
 

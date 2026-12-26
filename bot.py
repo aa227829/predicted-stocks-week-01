@@ -11,16 +11,14 @@ Strategy ("steady momentum, tight risk") — tuned for MPPM(gamma=10):
     1% daily vol is 0.5-0.67x, i.e. 30-40% invested).
   * Entry (open run each session): 5-day momentum + price above 10-day SMA
     filter; buys in two batches — half the target at open, the rest at the
-    mid run if the name is still above its 10-day SMA (next open tops up
-    any remainder).
+    mid run if the name is still above its 10-day SMA. A skipped second
+    batch is never topped up later: its notional is redirected to SPY
+    (total still capped at 35% invested).
   * Risk (every run): stop out a name down >2.5% from entry; trim half a
-    name up >2%; halve everything if SPY is down >1% on the day.
-  * Exit: liquidate everything at the final close run (Wed Dec 30).
-  * Fill guard: at least 10 stock fills in the window, counted
-    conservatively (one per order; a partial fill counts once; the BTC
-    bind order counts in the tag denominator but is not tagged). Planned
-    total is 12 fills (6 entry + 6 exit), leaving 2 spare; the final day
-    splits the exit into two tranches if the venue fill count is short.
+    name up >2%; halve everything (sell half of each position, never
+    liquidate) if SPY is down >1% on the day, at most once per trading day.
+  * Exit: liquidate half at the final open run (Wed Dec 30, ~09:35 ET) and
+    the rest at the final close run (15:35 ET).
 
 Quotes come from Yahoo Finance chart API (predicted.gg serves no quotes).
 Never trades blind: if fresh quotes are unavailable, the run does nothing.
@@ -292,9 +290,17 @@ class Bot:
             targets = {s: v * scale for s, v in targets.items()}
         return targets
 
-    def risk_checks(self, prices: dict[str, float]) -> None:
-        """Stops, trims, portfolio stop. Runs on every run."""
+    def risk_checks(self, prices: dict[str, float], today: str | None = None) -> None:
+        """Stops, trims, portfolio stop. Runs on every run.
+
+        Portfolio stop halves every position (sells half of each holding,
+        never liquidates) and fires at most once per trading day: the
+        trigger date is recorded in state["portfolio_stop_date"] and a
+        later run on the same day skips it, so open/mid/close runs cannot
+        halve repeatedly into a de facto liquidation.
+        """
         cfg = self.config
+        today = today or datetime.now(ET).strftime("%Y-%m-%d")
         entries = self.state.get("entries", {})
         # Per-name stop / trim.
         for sym, pos in list(self.positions.items()):
@@ -321,9 +327,13 @@ class Bot:
             invested = sum(p["qty"] * prices.get(s, p.get("mark") or 0)
                            for s, p in self.positions.items())
             if day_chg <= -cfg["portfolio_stop_pct"] and invested > 0:
-                log(f"PORTFOLIO STOP: SPY day {day_chg:+.2%} -> halve all positions")
-                for sym, pos in list(self.positions.items()):
-                    self.sell_qty(sym, pos["qty"] / 2.0)
+                if self.state.get("portfolio_stop_date") == today:
+                    log(f"PORTFOLIO STOP already triggered {today}; skipping (once per day)")
+                else:
+                    log(f"PORTFOLIO STOP: SPY day {day_chg:+.2%} -> halve all positions (sell half, not all)")
+                    for sym, pos in list(self.positions.items()):
+                        self.sell_qty(sym, pos["qty"] / 2.0)
+                    self.state["portfolio_stop_date"] = today
 
     def rebalance(self, targets: dict[str, float], prices: dict[str, float],
                   first_batch: bool = False) -> None:
@@ -331,8 +341,13 @@ class Bot:
 
         first_batch (day-1 open): a fresh name buys only entry_batch_frac
         of its target; the rest comes at the mid run if the name is still
-        above its 10-day SMA, or at the next open run. Names already held
-        top up to the full target (delayed second batch / rebalance).
+        above its 10-day SMA. A name already held tops up to the full
+        target only if it is still above its 10-day SMA at this run
+        (fresh check): if it has fallen below, its top-up is skipped and
+        the skipped notional is redirected to SPY (when SPY is targeted),
+        so the SMA filter is a real filter, not just a delay. Total
+        invested still respects the 35% cap because the redirected amount
+        replaces — never adds to — the skipped top-up.
         """
         cfg = self.config
         batch_frac = float(cfg.get("entry_batch_frac", 0.5))
@@ -341,6 +356,7 @@ class Bot:
                 log(f"ROTATE OUT {sym}: no longer targeted -> sell all")
                 self.sell_qty(sym, pos["qty"])
                 self.state.get("entries", {}).pop(sym, None)
+        spy_redirect = 0.0
         for sym, target in targets.items():
             price = prices.get(sym)
             if price is None:
@@ -349,10 +365,27 @@ class Bot:
             held = self.positions.get(sym, {}).get("qty", 0.0) * price
             desired = target * batch_frac if (first_batch and held <= 0) else target
             delta = desired - held
-            if delta > self.equity * 0.01:
-                log(f"BUY {sym}: target ${target:,.0f} held ${held:,.0f} -> +${delta:,.0f}")
-                self.buy_notional(sym, delta)
-                self.state.setdefault("entries", {})[sym] = {"price": price}
+            if delta <= self.equity * 0.01:
+                continue
+            if held > 0 and not self.above_sma(sym):
+                # Held name fell below its 10-day SMA: no top-up; the
+                # shortfall goes to SPY instead of chasing a broken name.
+                log(f"REBALANCE SKIP {sym}: below 10d SMA, top-up ${delta:,.0f} redirected to SPY")
+                if sym != "SPY":
+                    spy_redirect += delta
+                continue
+            log(f"BUY {sym}: target ${target:,.0f} held ${held:,.0f} -> +${delta:,.0f}")
+            self.buy_notional(sym, delta)
+            self.state.setdefault("entries", {})[sym] = {"price": price}
+        if spy_redirect > self.equity * 0.01 and "SPY" in targets:
+            if prices.get("SPY") is None:
+                log(f"SPY redirect ${spy_redirect:,.0f} skipped: no fresh SPY price")
+            else:
+                log(f"SPY REDIRECT: +${spy_redirect:,.0f} from skipped top-ups")
+                self.buy_notional("SPY", spy_redirect)
+                self.state.setdefault("entries", {})["SPY"] = {"price": prices["SPY"]}
+        elif spy_redirect > self.equity * 0.01:
+            log(f"SPY redirect ${spy_redirect:,.0f} stays cash: SPY not targeted")
 
     def above_sma(self, sym: str) -> bool:
         """Fresh check: is sym still above its 10-day SMA (daily closes)?"""
@@ -368,8 +401,13 @@ class Bot:
         """Mid run: second batch for held names still below target.
 
         Only tops up a name that is still above its 10-day SMA at midday
-        (fresh signal check). Buys the remainder to the full target.
+        (fresh signal check). A name that has fallen below its SMA gets
+        no top-up at all — the skipped notional is redirected to SPY
+        (when SPY is targeted; otherwise it stays cash), and it is never
+        topped up at a later open. Total invested still respects the 35%
+        cap because the redirected amount replaces the skipped top-up.
         """
+        spy_redirect = 0.0
         for sym, target in targets.items():
             price = prices.get(sym)
             if price is None:
@@ -378,11 +416,23 @@ class Bot:
             if target - held <= self.equity * 0.01:
                 continue
             if not self.above_sma(sym):
-                log(f"BATCH2 SKIP {sym}: no longer above 10d SMA at midday")
+                log(f"BATCH2 SKIP {sym}: no longer above 10d SMA at midday; "
+                    f"shortfall ${target - held:,.0f} redirected to SPY")
+                if sym != "SPY":
+                    spy_redirect += target - held
                 continue
             log(f"BATCH2 {sym}: held ${held:,.0f} -> top up to ${target:,.0f}")
             self.buy_notional(sym, target - held)
             self.state.setdefault("entries", {})[sym] = {"price": price}
+        if spy_redirect > self.equity * 0.01 and "SPY" in targets:
+            if prices.get("SPY") is None:
+                log(f"SPY redirect ${spy_redirect:,.0f} skipped: no fresh SPY price")
+            else:
+                log(f"SPY REDIRECT: +${spy_redirect:,.0f} from skipped batch-2 top-ups")
+                self.buy_notional("SPY", spy_redirect)
+                self.state.setdefault("entries", {})["SPY"] = {"price": prices["SPY"]}
+        elif spy_redirect > self.equity * 0.01:
+            log(f"SPY redirect ${spy_redirect:,.0f} stays cash: SPY not targeted")
 
     def liquidate(self, prices: dict[str, float], fraction: float = 1.0) -> None:
         for sym, pos in list(self.positions.items()):
@@ -417,29 +467,34 @@ class Bot:
         except Exception as exc:  # noqa: BLE001
             log(f"SPY prev close read failed: {exc}")
 
-        if mode == "close" and today_et == LAST_SESSION:
-            self.risk_checks(prices)
+        if mode == "open" and today_et == LAST_SESSION:
+            # Final day, fixed two-tranche exit: sell half at the open run,
+            # the rest at the close run. No new entries today.
+            self.risk_checks(prices, today=today_et)
+            self.refresh_venue()
+            self.liquidate(prices, fraction=0.5)
+        elif mode == "close" and today_et == LAST_SESSION:
+            self.risk_checks(prices, today=today_et)
             self.refresh_venue()
             self.liquidate(prices, fraction=1.0)
         elif mode == "open":
-            self.risk_checks(prices)
+            self.risk_checks(prices, today=today_et)
             self.refresh_venue()
             targets = self.targets()
             log(f"targets: { {k: round(v) for k, v in targets.items()} }")
             self.rebalance(targets, prices,
                            first_batch=(today_et == SESSION_DATES[0]))
-            # Fill guard: entries are split in two batches (open + mid) and
-            # the final exit splits in two tranches if the venue fill count
-            # is short; planned total is 12 fills (6 entry + 6 exit).
+            # Fill guard: entries are split in two batches (open + mid);
+            # the final exit is always split in two tranches (open + close).
+            # Planned total is 12 fills (6 entry + 6 exit).
         elif mode == "mid":
-            self.risk_checks(prices)
+            self.risk_checks(prices, today=today_et)
             if today_et == LAST_SESSION:
+                # Final day mid run: risk checks only, plus a fill-count
+                # log line. The exit is already fixed (half at open, rest
+                # at close) and is not conditioned on the fill count.
                 fills = self.count_stock_fills()
                 log(f"stock fills so far: {fills} (need >= 10)")
-                if fills < 10 and self.positions:
-                    # Split the final exit: sell half now, rest at close run.
-                    self.refresh_venue()
-                    self.liquidate(prices, fraction=0.5)
             else:
                 # Second entry batch: top up held names still above SMA.
                 targets = self.targets()
@@ -447,7 +502,7 @@ class Bot:
                 self.refresh_venue()
                 self.top_up_batch2(targets, prices)
         elif mode == "close":
-            self.risk_checks(prices)
+            self.risk_checks(prices, today=today_et)
         else:
             raise RuntimeError(f"unknown mode: {mode}")
         save_state(self.state_path, self.state)
